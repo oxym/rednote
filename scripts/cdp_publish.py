@@ -149,10 +149,43 @@ LOGIN_CACHE_FILE = os.path.abspath(
     os.path.join(SCRIPT_DIR, "..", "tmp", "login_status_cache.json")
 )
 
+# Headless QR login
+QR_LOGIN_OUTPUT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "tmp"))
+QR_LOGIN_OUTPUT_PATH = os.path.join(QR_LOGIN_OUTPUT_DIR, "qr_login.png")
+QR_LOGIN_REFRESH_INTERVAL = 110   # seconds; XHS QR codes expire ~120s
+QR_LOGIN_POLL_INTERVAL = 3        # seconds between login-check polls
+QR_CODE_SELECTORS = [
+    "img[class*='qr']",
+    "[class*='qrCode'] img",
+    "[class*='qr-code'] img",
+    ".login-container img",
+    "canvas[class*='qr']",
+]
+
 
 def _normalize_timing_jitter(value: float) -> float:
     """Clamp timing jitter to a safe range."""
     return max(0.0, min(MAX_TIMING_JITTER_RATIO, value))
+
+
+def _try_open_image(path: str) -> None:
+    """
+    Attempt to open an image file with the OS default viewer (best-effort).
+
+    Silently swallows errors — the caller already printed the file path so
+    the user can open it manually if the automatic open fails.
+    """
+    import subprocess
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            # Linux/WSL — xdg-open may not be present on headless servers
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 def _is_local_host(host: str) -> bool:
@@ -574,6 +607,96 @@ class XiaohongshuPublisher:
         self._send("Page.navigate", {"url": url})
         self._sleep(PAGE_LOAD_WAIT, minimum_seconds=1.0)
 
+    def _capture_screenshot(self, clip: dict | None = None) -> bytes:
+        """
+        Capture a screenshot of the current page via CDP.
+
+        Args:
+            clip: Optional dict with keys {x, y, width, height, scale} to
+                  capture only a region. If None, captures the full viewport.
+
+        Returns:
+            Raw PNG bytes.
+        """
+        params: dict = {"format": "png"}
+        if clip is not None:
+            params["clip"] = clip
+        result = self._send("Page.captureScreenshot", params)
+        data_b64: str = result.get("data", "")
+        if not data_b64:
+            raise CDPError("Page.captureScreenshot returned no data")
+        return base64.b64decode(data_b64)
+
+    def capture_login_qr_code(self, output_path: str | None = None) -> str:
+        """
+        Capture the QR code from the current login page and save as a PNG.
+
+        Tries a list of CSS selectors to locate the QR code element and
+        capture only that region. Falls back to a full-page screenshot if
+        no suitable element is found.
+
+        Args:
+            output_path: Destination file path. Defaults to
+                         ``tmp/qr_login.png`` relative to the project root.
+
+        Returns:
+            Absolute path of the saved PNG file.
+        """
+        if output_path is None:
+            output_path = QR_LOGIN_OUTPUT_PATH
+
+        # Try each selector; return bounding rect of the first visible match.
+        selectors_js = json.dumps(QR_CODE_SELECTORS)
+        rect = self._evaluate(f"""
+            (() => {{
+                const selectors = {selectors_js};
+                for (const sel of selectors) {{
+                    const nodes = document.querySelectorAll(sel);
+                    for (const node of nodes) {{
+                        if (!(node instanceof HTMLElement)) {{
+                            continue;
+                        }}
+                        const r = node.getBoundingClientRect();
+                        if (r.width >= 64 && r.height >= 64) {{
+                            return {{
+                                x: r.left,
+                                y: r.top,
+                                width: r.width,
+                                height: r.height,
+                            }};
+                        }}
+                    }}
+                }}
+                return null;
+            }})()
+        """)
+
+        clip: dict | None = None
+        if rect and isinstance(rect, dict):
+            padding = 12  # pixels of breathing room around the element
+            clip = {
+                "x": max(0.0, rect["x"] - padding),
+                "y": max(0.0, rect["y"] - padding),
+                "width": rect["width"] + padding * 2,
+                "height": rect["height"] + padding * 2,
+                "scale": 1,
+            }
+            print(
+                f"[cdp_publish] QR element found at "
+                f"({rect['x']:.0f}, {rect['y']:.0f}), "
+                f"size {rect['width']:.0f}x{rect['height']:.0f}."
+            )
+        else:
+            print("[cdp_publish] QR element not found via selectors; capturing full page.")
+
+        png_bytes = self._capture_screenshot(clip=clip)
+
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        with open(output_path, "wb") as fh:
+            fh.write(png_bytes)
+
+        return os.path.abspath(output_path)
+
     # ------------------------------------------------------------------
     # Login check
     # ------------------------------------------------------------------
@@ -738,6 +861,62 @@ class XiaohongshuPublisher:
             "\n[cdp_publish] Login page is open.\n"
             "  Please scan the QR code in the Chrome window to log in.\n"
         )
+
+    def headless_qr_login(self, timeout_seconds: int = 300) -> bool:
+        """
+        Perform QR code login in headless Chrome.
+
+        Saves the QR code to disk as a PNG, prints the file path with
+        instructions, attempts to open the image with the OS viewer, and
+        polls for login completion every few seconds. Refreshes the QR code
+        image automatically before it expires (~120 s on XHS).
+
+        Args:
+            timeout_seconds: Maximum seconds to wait for the user to scan.
+
+        Returns:
+            True if login is detected before the timeout, False otherwise.
+        """
+        self.open_login_page()
+        self._sleep(2, minimum_seconds=1.0)  # allow JS to render the QR code
+
+        qr_path = self.capture_login_qr_code()
+
+        print(
+            f"\n[cdp_publish] QR code saved to: {qr_path}\n"
+            "  Open the file and scan it with the Xiaohongshu mobile app to log in.\n"
+            "  The QR code will be refreshed automatically before it expires.\n"
+        )
+        _try_open_image(qr_path)
+
+        deadline = time.time() + timeout_seconds
+        last_refresh = time.time()
+
+        while time.time() < deadline:
+            self._sleep(QR_LOGIN_POLL_INTERVAL, minimum_seconds=QR_LOGIN_POLL_INTERVAL)
+
+            if self.check_login():
+                print("[cdp_publish] Login detected. QR scan successful.")
+                return True
+
+            # Refresh QR code before it expires
+            elapsed_since_refresh = time.time() - last_refresh
+            if elapsed_since_refresh >= QR_LOGIN_REFRESH_INTERVAL:
+                print("[cdp_publish] QR code expiring soon, refreshing...")
+                self._navigate("https://creator.xiaohongshu.com/login")
+                self._sleep(2, minimum_seconds=1.0)
+                try:
+                    qr_path = self.capture_login_qr_code()
+                    print(f"[cdp_publish] QR code refreshed: {qr_path}")
+                    _try_open_image(qr_path)
+                except Exception as exc:
+                    print(f"[cdp_publish] Warning: QR refresh failed: {exc}")
+                last_refresh = time.time()
+
+        print(
+            f"[cdp_publish] Timed out after {timeout_seconds}s waiting for QR scan."
+        )
+        return False
 
     # ------------------------------------------------------------------
     # Feed discovery actions
@@ -2577,8 +2756,9 @@ def main():
             sys.exit(1)
         return
 
-    # Commands that require Chrome - login/re-login/switch-account always headed
-    if args.command in ("login", "re-login", "switch-account"):
+    # re-login and switch-account always require a headed window.
+    # login now supports headless mode via headless_qr_login().
+    if args.command in ("re-login", "switch-account"):
         headless = False
 
     if local_mode:
@@ -2737,12 +2917,25 @@ def main():
                 print(f"CONTENT_DATA_CSV: {csv_path}")
 
         elif args.command == "login":
-            # Ensure headed mode for QR scanning
-            if local_mode:
-                restart_chrome(port=port, headless=False, account=account)
-            publisher.connect(reuse_existing_tab=reuse_existing_tab)
-            publisher.open_login_page()
-            print("LOGIN_READY")
+            if headless:
+                # Headless mode: capture QR code as PNG and poll for scan.
+                if local_mode:
+                    restart_chrome(port=port, headless=True, account=account)
+                publisher.connect(reuse_existing_tab=reuse_existing_tab)
+                success = publisher.headless_qr_login(timeout_seconds=300)
+                if success:
+                    print("LOGIN_SUCCESS")
+                    sys.exit(0)
+                else:
+                    print("LOGIN_TIMEOUT", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                # Headed mode: show browser window for direct QR scanning.
+                if local_mode:
+                    restart_chrome(port=port, headless=False, account=account)
+                publisher.connect(reuse_existing_tab=reuse_existing_tab)
+                publisher.open_login_page()
+                print("LOGIN_READY")
 
         elif args.command == "re-login":
             # Ensure headed mode, clear cookies, re-open login page for same account
