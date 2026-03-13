@@ -52,6 +52,10 @@ def get_chrome_path() -> str:
                 "/usr/bin/google-chrome-stable",
                 "/usr/bin/chromium-browser",
                 "/usr/bin/chromium",
+                # Playwright-managed Chromium (common in dev/CI environments)
+                os.path.expanduser(
+                    "~/.cache/ms-playwright/chromium-1194/chrome-linux/chrome"
+                ),
             ]
         )
 
@@ -144,6 +148,11 @@ def launch_chrome(
 
     if headless:
         cmd.append("--headless=new")
+
+    # Running as root (e.g. in containers/CI) requires --no-sandbox
+    if sys.platform != "win32" and os.getuid() == 0:  # type: ignore[attr-defined]
+        cmd.append("--no-sandbox")
+        cmd.append("--disable-gpu")
 
     mode_label = "headless" if headless else "headed"
     account_label = account or "default"
