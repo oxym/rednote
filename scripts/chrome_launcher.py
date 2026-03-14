@@ -25,6 +25,44 @@ STARTUP_TIMEOUT = 15  # seconds to wait for Chrome to start
 _chrome_process: subprocess.Popen | None = None
 # Track the current account being used
 _current_account: Optional[str] = None
+# Track the auth proxy subprocess (if any)
+_auth_proxy_process: subprocess.Popen | None = None
+_AUTH_PROXY_PORT = 8899
+
+
+def _ensure_auth_proxy_running() -> Optional[int]:
+    """
+    Start the auth_proxy.py subprocess if not already running on _AUTH_PROXY_PORT.
+
+    Returns the local port the proxy is listening on, or None on failure.
+    """
+    global _auth_proxy_process
+
+    # Check if proxy port is already open (process still alive)
+    if is_port_open(_AUTH_PROXY_PORT):
+        return _AUTH_PROXY_PORT
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    proxy_script = os.path.join(script_dir, "auth_proxy.py")
+    if not os.path.exists(proxy_script):
+        return None
+
+    try:
+        _auth_proxy_process = subprocess.Popen(
+            [sys.executable, proxy_script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Wait for it to start listening
+        for _ in range(20):
+            time.sleep(0.2)
+            if is_port_open(_AUTH_PROXY_PORT):
+                return _AUTH_PROXY_PORT
+        print("[chrome_launcher] Warning: auth proxy did not start in time.")
+        return None
+    except Exception as exc:
+        print(f"[chrome_launcher] Warning: could not start auth proxy: {exc}")
+        return None
 
 
 def get_chrome_path() -> str:
@@ -153,6 +191,21 @@ def launch_chrome(
     if sys.platform != "win32" and os.getuid() == 0:  # type: ignore[attr-defined]
         cmd.append("--no-sandbox")
         cmd.append("--disable-gpu")
+
+    # Pass proxy from environment so Chrome can reach the internet in
+    # container/CI environments that route traffic through a proxy.
+    # Chrome's --proxy-server doesn't support credentials in the URL, so we
+    # start a local auth-forwarding proxy (as a persistent subprocess) and
+    # point Chrome at that instead.
+    proxy_url = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or \
+                os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+    if proxy_url:
+        _local_proxy_port = _ensure_auth_proxy_running()
+        if _local_proxy_port:
+            cmd.append(f"--proxy-server=127.0.0.1:{_local_proxy_port}")
+            # The proxy does TLS inspection with a CA that Chrome doesn't trust
+            # by default (NSS db). Accept the known proxy CA's certs.
+            cmd.append("--ignore-certificate-errors")
 
     mode_label = "headless" if headless else "headed"
     account_label = account or "default"

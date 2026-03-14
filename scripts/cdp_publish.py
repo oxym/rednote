@@ -158,9 +158,18 @@ QR_CODE_SELECTORS = [
     "img[class*='qr']",
     "[class*='qrCode'] img",
     "[class*='qr-code'] img",
-    ".login-container img",
     "canvas[class*='qr']",
+    # XHS creator login: QR image shown after clicking the switch icon
+    "img.css-1lhmg90",
+    # Fallback: any img/canvas inside the QR mode panel with decent size
+    ".css-dvxtzn img",
+    ".css-1d81qt0 img",
+    ".login-container canvas",
+    "canvas",
 ]
+
+# CSS selector for the icon that switches from SMS login to QR code login
+QR_SWITCH_SELECTOR = "img.css-wemwzq"
 
 
 def _normalize_timing_jitter(value: float) -> float:
@@ -334,6 +343,24 @@ class CDPError(Exception):
     """Error communicating with Chrome via CDP."""
 
 
+def _get_proxy_credentials() -> "tuple[str, str] | None":
+    """Extract (username, password) from proxy env vars, or None if not set."""
+    from urllib.parse import urlparse
+    proxy_url = (
+        os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or
+        os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+    )
+    if not proxy_url:
+        return None
+    try:
+        parsed = urlparse(proxy_url)
+        if parsed.username and parsed.password:
+            return (parsed.username, parsed.password)
+    except Exception:
+        pass
+    return None
+
+
 class XiaohongshuPublisher:
     """Automates publishing to Xiaohongshu via CDP."""
 
@@ -353,6 +380,7 @@ class XiaohongshuPublisher:
         self.login_cache_ttl_hours = DEFAULT_LOGIN_CACHE_TTL_HOURS
         self.login_cache_ttl_seconds = self.login_cache_ttl_hours * 3600
         self.login_cache_file = LOGIN_CACHE_FILE
+        self._proxy_credentials: tuple[str, str] | None = _get_proxy_credentials()
 
     def _login_cache_key(self, scope: str) -> str:
         """Build a unique cache key for one login scope."""
@@ -556,6 +584,14 @@ class XiaohongshuPublisher:
         self.ws = ws_client.connect(ws_url)
         print("[cdp_publish] Connected to Chrome tab.")
 
+        # Enable proxy auth handling if credentials are available.
+        # patterns=[] means no requestPaused events; only authRequired fires.
+        if self._proxy_credentials:
+            try:
+                self._send("Fetch.enable", {"handleAuthRequests": True, "patterns": []})
+            except Exception:
+                pass  # Non-fatal; older Chrome versions may not support it
+
     def disconnect(self):
         """Close the WebSocket connection."""
         if self.ws:
@@ -586,6 +622,36 @@ class XiaohongshuPublisher:
                 if "error" in data:
                     raise CDPError(f"CDP error: {data['error']}")
                 return data.get("result", {})
+            # Handle proxy auth challenges inline
+            if data.get("method") == "Fetch.authRequired" and self._proxy_credentials:
+                request_id = data.get("params", {}).get("requestId")
+                if request_id:
+                    username, password = self._proxy_credentials
+                    sub_id = self._msg_id + 10000  # use offset to avoid collision
+                    auth_msg = {
+                        "id": sub_id,
+                        "method": "Fetch.continueWithAuth",
+                        "params": {
+                            "requestId": request_id,
+                            "authChallengeResponse": {
+                                "response": "ProvideCredentials",
+                                "username": username,
+                                "password": password,
+                            },
+                        },
+                    }
+                    self.ws.send(json.dumps(auth_msg))
+                    # Drain until we get the ack for our auth command
+                    while True:
+                        ack_raw = self.ws.recv()
+                        ack = json.loads(ack_raw)
+                        if ack.get("id") == sub_id:
+                            break
+                        # If it's the original response, return it directly
+                        if ack.get("id") == self._msg_id:
+                            if "error" in ack:
+                                raise CDPError(f"CDP error: {ack['error']}")
+                            return ack.get("result", {})
             # else: it's an event, skip it
 
     def _evaluate(self, expression: str) -> Any:
@@ -645,51 +711,72 @@ class XiaohongshuPublisher:
         if output_path is None:
             output_path = QR_LOGIN_OUTPUT_PATH
 
-        # Try each selector; return bounding rect of the first visible match.
+        # First try: extract the QR image directly from its data-URL src.
+        # This is more reliable than screenshotting viewport coordinates.
         selectors_js = json.dumps(QR_CODE_SELECTORS)
-        rect = self._evaluate(f"""
+        img_src = self._evaluate(f"""
             (() => {{
                 const selectors = {selectors_js};
                 for (const sel of selectors) {{
                     const nodes = document.querySelectorAll(sel);
                     for (const node of nodes) {{
-                        if (!(node instanceof HTMLElement)) {{
-                            continue;
-                        }}
+                        if (!(node instanceof HTMLElement)) continue;
                         const r = node.getBoundingClientRect();
-                        if (r.width >= 64 && r.height >= 64) {{
-                            return {{
-                                x: r.left,
-                                y: r.top,
-                                width: r.width,
-                                height: r.height,
-                            }};
-                        }}
+                        if (r.width < 64 || r.height < 64) continue;
+                        const src = node.src || node.getAttribute("src") || "";
+                        if (src.startsWith("data:image/")) return src;
                     }}
                 }}
                 return null;
             }})()
         """)
 
-        clip: dict | None = None
-        if rect and isinstance(rect, dict):
-            padding = 12  # pixels of breathing room around the element
-            clip = {
-                "x": max(0.0, rect["x"] - padding),
-                "y": max(0.0, rect["y"] - padding),
-                "width": rect["width"] + padding * 2,
-                "height": rect["height"] + padding * 2,
-                "scale": 1,
-            }
-            print(
-                f"[cdp_publish] QR element found at "
-                f"({rect['x']:.0f}, {rect['y']:.0f}), "
-                f"size {rect['width']:.0f}x{rect['height']:.0f}."
-            )
-        else:
-            print("[cdp_publish] QR element not found via selectors; capturing full page.")
+        png_bytes: bytes | None = None
+        if img_src and isinstance(img_src, str) and img_src.startswith("data:image/"):
+            try:
+                b64_data = img_src.split(",", 1)[1]
+                png_bytes = base64.b64decode(b64_data)
+                print("[cdp_publish] QR code extracted directly from image src.")
+            except Exception as exc:
+                print(f"[cdp_publish] Warning: could not decode QR src: {exc}")
+                png_bytes = None
 
-        png_bytes = self._capture_screenshot(clip=clip)
+        if png_bytes is None:
+            # Fallback: screenshot the QR element region via bounding box.
+            rect = self._evaluate(f"""
+                (() => {{
+                    const selectors = {selectors_js};
+                    for (const sel of selectors) {{
+                        const nodes = document.querySelectorAll(sel);
+                        for (const node of nodes) {{
+                            if (!(node instanceof HTMLElement)) continue;
+                            const r = node.getBoundingClientRect();
+                            if (r.width >= 64 && r.height >= 64) {{
+                                return {{x: r.left, y: r.top, width: r.width, height: r.height}};
+                            }}
+                        }}
+                    }}
+                    return null;
+                }})()
+            """)
+            clip: dict | None = None
+            if rect and isinstance(rect, dict):
+                padding = 12
+                clip = {
+                    "x": max(0.0, rect["x"] - padding),
+                    "y": max(0.0, rect["y"] - padding),
+                    "width": rect["width"] + padding * 2,
+                    "height": rect["height"] + padding * 2,
+                    "scale": 1,
+                }
+                print(
+                    f"[cdp_publish] QR element found at "
+                    f"({rect['x']:.0f}, {rect['y']:.0f}), "
+                    f"size {rect['width']:.0f}x{rect['height']:.0f}."
+                )
+            else:
+                print("[cdp_publish] QR element not found via selectors; capturing full page.")
+            png_bytes = self._capture_screenshot(clip=clip)
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, "wb") as fh:
@@ -721,6 +808,13 @@ class XiaohongshuPublisher:
         # Check if we got redirected to a login page
         current_url = self._evaluate("window.location.href")
         print(f"[cdp_publish] Current URL: {current_url}")
+
+        # Treat network/browser error pages as "not logged in"
+        if not current_url or current_url.startswith("chrome-error://") or \
+                current_url.startswith("about:"):
+            self._set_login_cache(scope, logged_in=False)
+            print("[cdp_publish] NOT LOGGED IN (page failed to load — network/proxy issue?).")
+            return False
 
         if "login" in current_url.lower():
             self._set_login_cache(scope, logged_in=False)
@@ -857,6 +951,18 @@ class XiaohongshuPublisher:
             self._navigate("https://creator.xiaohongshu.com/login")
             self._sleep(2, minimum_seconds=1.0)
         self._clear_login_cache()
+
+        # The login page defaults to SMS mode; click the QR switch icon if present
+        switched = self._evaluate(f"""
+            (() => {{
+                const el = document.querySelector({json.dumps(QR_SWITCH_SELECTOR)});
+                if (el) {{ el.click(); return true; }}
+                return false;
+            }})()
+        """)
+        if switched:
+            self._sleep(1.5, minimum_seconds=1.0)
+
         print(
             "\n[cdp_publish] Login page is open.\n"
             "  Please scan the QR code in the Chrome window to log in.\n"
